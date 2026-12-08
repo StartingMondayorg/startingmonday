@@ -30,13 +30,17 @@ const GUIDANCE_PATTERNS = [
 // Returns up to 8 filing-derived articles: 8-K material events plus 10-Q/10-K context where available.
 // Shape: { title, description, link, pubDate, filingForm, filingItems, filingFocus }
 // When { supabase, companyId } provided, also indexes all 8-K filings (12 months) into sec_filings.
-export async function fetchSecFilings(companyName, { supabase, companyId } = {}) {
-  const emptyStats = {
+function emptyIndexStats() {
+  return {
     filingsConsidered: 0,
     filingsIndexed: 0,
     latestFilingDate: null,
     latestIngestedAt: null,
   }
+}
+
+export async function fetchSecFilings(companyName, { supabase, companyId } = {}) {
+  const emptyStats = emptyIndexStats()
 
   try {
     const cikPadded = await findCik(companyName, { supabase, companyId })
@@ -64,7 +68,88 @@ export async function fetchSecFilings(companyName, { supabase, companyId } = {})
   }
 }
 
-// Step 1: find the CIK — reads from DB cache first, falls back to EDGAR full-text search.
+// SMK-509: a full-text hit only proves a filing MENTIONS the name. The filer is the
+// entity in _source.display_names / _source.ciks, and we accept it only when its
+// name equals the company name after normalization. Never use the _id prefix: that
+// is the accession number's submitter, often a filing agent (Donnelley, Toppan
+// Merrill), not the company. entity_name is not in the EFTS response at all; the
+// old check read it as '' and accepted the first hit for every company.
+const CORPORATE_SUFFIXES = new Set([
+  'inc', 'incorporated', 'corp', 'corporation', 'co', 'company', 'ltd', 'limited',
+  'llc', 'lp', 'plc', 'sa', 'ag', 'nv', 'se',
+])
+
+export function normalizeEntityName(name) {
+  const words = String(name ?? '')
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ') // parentheticals on either side: "Acme (ACME)"
+    // SEC state and agent tags, only as their own word: "CORP /DE/", "/FA"; never "Bath/Beyond".
+    .replace(/(^|\s)\/[a-z]{2,3}\/?(?=\s|$)/g, ' ')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9 ]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+  if (words[0] === 'the') words.shift()
+  // "ELI LILLY & Co" -> "eli lilly and co" -> "eli lilly"
+  while (words.length > 1 && (CORPORATE_SUFFIXES.has(words[words.length - 1]) || words[words.length - 1] === 'and')) words.pop()
+  return words.join(' ')
+}
+
+// display_names entries look like "ADVANCED MICRO DEVICES INC  (AMD)  (CIK 0000002488)".
+function parseDisplayName(displayName) {
+  const cik = /\(CIK\s+(\d{1,10})\)/.exec(displayName)?.[1] ?? null
+  const name = displayName.replace(/\s*\([^)]*\)/g, '').trim()
+  return { name, cik: cik ? cik.padStart(10, '0') : null }
+}
+
+export function pickCikFromHits(companyName, hits) {
+  const target = normalizeEntityName(companyName)
+  if (!target) return null
+  for (const hit of hits ?? []) {
+    const src = hit?._source ?? {}
+    const names = Array.isArray(src.display_names) ? src.display_names : []
+    const ciks = Array.isArray(src.ciks) ? src.ciks : []
+    for (let i = 0; i < names.length; i++) {
+      const parsed = parseDisplayName(String(names[i]))
+      const cik = parsed.cik ?? (ciks[i] ? String(ciks[i]).padStart(10, '0') : null)
+      if (cik && normalizeEntityName(parsed.name) === target) return cik
+    }
+  }
+  return null
+}
+
+// SMK-509: filings mention the name but none is filed under it (the SEC name differs,
+// for example "Goldman Sachs" vs "GOLDMAN SACHS GROUP INC", or the filer is past page 1).
+// That is unknown, not private: ask EDGAR again after this long instead of on every scan.
+export const NO_MATCH_RETRY_MS = 30 * 24 * 60 * 60 * 1000
+
+// What the companies row already tells us. Returns { cik } to use a cached CIK,
+// { skip: true } to stay off EDGAR, or {} to search.
+export function cachedCikDecision(row, now = Date.now()) {
+  if (row?.sec_cik_padded) return { cik: row.sec_cik_padded }
+  // Zero EDGAR hits on a prior run: marked non-public, don't re-query.
+  if (row?.is_public_company === false) return { skip: true }
+  const resolvedAt = row?.sec_cik_resolved_at ? Date.parse(row.sec_cik_resolved_at) : NaN
+  if (Number.isFinite(resolvedAt) && now - resolvedAt < NO_MATCH_RETRY_MS) return { skip: true }
+  return {}
+}
+
+// The companies update for a search result. Only zero hits marks a company private;
+// hits with no filer of that name leave is_public_company as it was.
+export function cikCacheUpdate(cikPadded, hitCount, nowIso = new Date().toISOString()) {
+  if (cikPadded) {
+    return {
+      sec_cik:             cikPadded.replace(/^0+/, ''),
+      sec_cik_padded:      cikPadded,
+      sec_cik_resolved_at: nowIso,
+      is_public_company:   true,
+    }
+  }
+  if (hitCount === 0) return { sec_cik_resolved_at: nowIso, is_public_company: false }
+  return { sec_cik_resolved_at: nowIso }
+}
+
+// Step 1: find the CIK. Reads from DB cache first, falls back to EDGAR full-text search.
 // Persists the resolved (or confirmed-absent) CIK back to the companies row so subsequent
 // scans skip the network round-trip.
 async function findCik(companyName, { supabase, companyId } = {}) {
@@ -72,16 +157,16 @@ async function findCik(companyName, { supabase, companyId } = {}) {
   if (supabase && companyId) {
     const { data } = await supabase
       .from('companies')
-      .select('sec_cik_padded, is_public_company')
+      .select('sec_cik_padded, is_public_company, sec_cik_resolved_at')
       .eq('id', companyId)
       .maybeSingle()
 
-    if (data?.sec_cik_padded) return data.sec_cik_padded
-    // Explicitly marked non-public on a prior run — don't re-query EDGAR.
-    if (data?.is_public_company === false) return null
+    const cached = cachedCikDecision(data)
+    if (cached.cik) return cached.cik
+    if (cached.skip) return null
   }
 
-  // EDGAR full-text search — find a recent 8-K filed by this company name.
+  // EDGAR full-text search: find a recent 8-K that mentions this company name.
   const since = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
   const url = `${EDGAR_SEARCH}?q=${encodeURIComponent(`"${companyName}"`)}&forms=8-K&dateRange=custom&startdt=${since}`
 
@@ -90,35 +175,11 @@ async function findCik(companyName, { supabase, companyId } = {}) {
 
   const json = await res.json()
   const hits = json.hits?.hits ?? []
-
-  const searchName = companyName.toLowerCase().replace(/[,\.]/g, '').trim()
-
-  let cikPadded = null
-  for (const hit of hits) {
-    const entityName = (hit._source.entity_name ?? '').toLowerCase().replace(/[,\.]/g, '').trim()
-    // Accept if either name contains the other's first three words (handles "Corp", "Inc" suffixes).
-    const entityWords = entityName.split(/\s+/).slice(0, 3).join(' ')
-    const searchWords = searchName.split(/\s+/).slice(0, 3).join(' ')
-    if (entityName.includes(searchWords) || searchName.includes(entityWords)) {
-      cikPadded = hit._id.split('-')[0]
-      break
-    }
-  }
+  const cikPadded = pickCikFromHits(companyName, hits)
 
   // Persist result so future scans skip this lookup.
   if (supabase && companyId) {
-    const update = cikPadded
-      ? {
-          sec_cik:             cikPadded.replace(/^0+/, ''),
-          sec_cik_padded:      cikPadded,
-          sec_cik_resolved_at: new Date().toISOString(),
-          is_public_company:   true,
-        }
-      : {
-          sec_cik_resolved_at: new Date().toISOString(),
-          is_public_company:   false,
-        }
-    await supabase.from('companies').update(update).eq('id', companyId)
+    await supabase.from('companies').update(cikCacheUpdate(cikPadded, hits.length)).eq('id', companyId)
   }
 
   return cikPadded
@@ -129,12 +190,13 @@ async function getRecentFilings(companyName, cikPadded, { supabase, companyId } 
   const cik = cikPadded.replace(/^0+/, '')
   const url = `${EDGAR_SUBS}/CIK${cikPadded}.json`
 
+  // Callers read .articles and .indexStats, so a miss returns that shape, never a bare [].
   const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(8000) })
-  if (!res.ok) return []
+  if (!res.ok) return { articles: [], indexStats: emptyIndexStats() }
 
   const data = await res.json()
   const f = data.filings?.recent
-  if (!f) return []
+  if (!f) return { articles: [], indexStats: emptyIndexStats() }
 
   // Index all 8-K filings from the past 12 months for trend detection
   let indexStats = {
