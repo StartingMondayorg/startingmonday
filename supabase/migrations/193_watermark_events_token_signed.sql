@@ -13,10 +13,16 @@
 alter table public.watermark_events
   add column if not exists token_signed boolean not null default false;
 
-comment on column public.watermark_events.token_signed is
-  'True when the open came from an HMAC-signed pixel token. The route rejects unsigned tokens, so new rows are always true; false marks rows from before signing (SMK-506).';
+-- Rows that exist now were written before signing and keep false. The route
+-- rejects unsigned tokens, so every insert from here on is signed: default true,
+-- so a future write path that omits the column cannot mark a signed open unsigned.
+alter table public.watermark_events
+  alter column token_signed set default true;
 
--- Verification: expect one row, data_type boolean, is_nullable NO, default false.
+comment on column public.watermark_events.token_signed is
+  'True when the open came from an HMAC-signed pixel token. Rows from before migration 193 are false (unsigned era); the route rejects unsigned tokens, so new rows are true (SMK-506).';
+
+-- Verification: expect one row, data_type boolean, is_nullable NO, default true.
 select column_name, data_type, is_nullable, column_default
 from information_schema.columns
 where table_schema = 'public'
