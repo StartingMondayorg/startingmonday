@@ -278,6 +278,13 @@ const JOB_TIMEOUTS_MS = {
   'weekly-report-job':     15 * 60_000,
   'briefing-job':           3 * 60_000,
   'onboarding-video-job':   4 * 60_000,
+  // SMK-510: these three ran past the 5-minute default on every run and
+  // reported a timeout, then completed normally. Limits are about twice the
+  // longest run in the Railway logs (Oct 28 to Dec 14 2026 UTC): ats-poller 9 min,
+  // cohort-builder 45 min, signal-job 2 h 31 min.
+  'ats-poller-job':        20 * 60_000,
+  'cohort-builder-job':    90 * 60_000,
+  'signal-job':           240 * 60_000,
 }
 const DEFAULT_JOB_TIMEOUT_MS = 5 * 60_000
 JOB_TIMEOUTS_MS['watchlist-scan-job'] = 15 * 60_000
@@ -297,7 +304,7 @@ JOB_TIMEOUTS_MS['watchlist-scan-job'] = 15 * 60_000
 const CRON_MONITORS = {
   'briefing-job':       { schedule: '*/5 * * * *',    checkinMargin: 5,  maxRuntime: 5 },
   'scan-job':           { schedule: '0 8 * * 1,3,5',  checkinMargin: 30, maxRuntime: 15 },
-  'signal-job':         { schedule: '30 8 * * 1,3,5', checkinMargin: 30, maxRuntime: 10 },
+  'signal-job':         { schedule: '30 8 * * 1,3,5', checkinMargin: 30, maxRuntime: 250 },
   'usage-monitor-job':  { schedule: '0 9 * * *',      checkinMargin: 30, maxRuntime: 10 },
   'dlq-monitor-job':    { schedule: '25 * * * *',     checkinMargin: 10, maxRuntime: 10 },
   'edgar-watchdog-job': { schedule: '10 * * * *',     checkinMargin: 10, maxRuntime: 10 },
