@@ -29,7 +29,8 @@ export async function runCanonicalBackfillJob() {
       .from('company_signals')
       .select('id, company_id, signal_type, signal_summary, signal_date, source_url, source_kind, confidence, focus_tags, evidence_snippets, partner_entities, filing_form, filing_items')
       .is('event_id', null)
-      .order('created_at', { ascending: true })
+      // SMK-510: company_signals has no created_at; its insert timestamp is detected_at (migration 001).
+      .order('detected_at', { ascending: true })
       .limit(BATCH_SIZE)
 
     if (error) {
