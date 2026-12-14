@@ -280,7 +280,7 @@ const JOB_TIMEOUTS_MS = {
   'onboarding-video-job':   4 * 60_000,
   // SMK-510: these three ran past the 5-minute default on every run and
   // reported a timeout, then completed normally. Limits are about twice the
-  // longest run in the Railway logs (Oct 28 to Dec 14 2026): ats-poller 9 min,
+  // longest run in the Railway logs (Oct 28 to Dec 14 2026 UTC): ats-poller 9 min,
   // cohort-builder 45 min, signal-job 2 h 31 min.
   'ats-poller-job':        20 * 60_000,
   'cohort-builder-job':    90 * 60_000,

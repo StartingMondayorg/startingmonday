@@ -33,10 +33,9 @@ export async function runCanonicalBackfillJob() {
       .order('detected_at', { ascending: true })
       .limit(BATCH_SIZE)
 
-    if (error) {
-      logger.error('canonical-backfill-job: fetch failed', { error: error.message })
-      return
-    }
+    // SMK-510: throw rather than return, so runJob reports the failure to Sentry
+    // and email. A logged-and-returned error failed silently for weeks.
+    if (error) throw new Error(`canonical-backfill-job: fetch failed: ${error.message}`)
     if (!signals?.length) {
       logger.info('canonical-backfill-job: nothing to backfill')
       return
@@ -44,10 +43,11 @@ export async function runCanonicalBackfillJob() {
 
     // Fetch the distinct companies for this batch in one query.
     const companyIds = [...new Set(signals.map(s => s.company_id))]
-    const { data: companies } = await supabase
+    const { data: companies, error: companiesError } = await supabase
       .from('companies')
       .select('id, name, company_url, sector, is_public_company, sec_cik_padded, canonical_company_id')
       .in('id', companyIds)
+    if (companiesError) throw new Error(`canonical-backfill-job: company fetch failed: ${companiesError.message}`)
     const companyById = new Map((companies ?? []).map(c => [c.id, c]))
 
     for (const signal of signals) {
